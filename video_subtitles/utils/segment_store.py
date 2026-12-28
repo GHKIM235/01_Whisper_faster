@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from utils.atomic import atomic_write
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -24,7 +25,7 @@ def save_segments(
         payload["meta"]["source_video"] = str(source_video)
 
     text = json.dumps(payload, ensure_ascii=False, indent=2)
-    path.write_text(text, encoding="utf-8")
+    atomic_write(path, text)
     return path
 
 

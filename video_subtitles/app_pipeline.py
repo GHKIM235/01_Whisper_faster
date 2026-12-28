@@ -22,6 +22,7 @@ except ImportError:
     sys.path.append(os.getcwd())
     import config
 
+from faster_whisper.audio import decode_audio
 from services.audio_extractor import extract_audio
 from services.gap_rescuer import GapRescuer
 from services.srt_writer import write_srt
@@ -40,6 +41,8 @@ class ProcessingOptions:
     skip_translate: bool = config.SKIP_TRANSLATION
     translate_only: bool = False
     enable_rescue: bool = config.ENABLE_GAP_RESCUE
+    batch_size: int = 1
+    recheck: bool = False
 
 
 class TeeLogger(io.TextIOBase):
@@ -97,7 +100,7 @@ def backup_existing_file(file_path: Path) -> Optional[Path]:
     if file_path.exists():
         timestamp = time.strftime("%Y%m%d_%H%M%S")
         backup_path = file_path.with_name(f"{file_path.stem}_{timestamp}{file_path.suffix}")
-        shutil.move(str(file_path), str(backup_path))
+        shutil.copy2(str(file_path), str(backup_path))
         return backup_path
     return None
 
@@ -172,8 +175,7 @@ def process_single_video(
                 json_path = output_dir / f"{file_stem}_segments.json"
 
             if not json_path.exists():
-                print(f"[ERROR] Segments file not found: {json_path.name}")
-                return
+                raise RuntimeError(f"Segments file not found: {json_path.name}")
 
             print(f"[LOAD] Loading segments from: {json_path.name}")
             segments, _ = load_segments(json_path)
@@ -182,17 +184,21 @@ def process_single_video(
             work_dir.mkdir(parents=True, exist_ok=True)
 
             if not task_path.exists():
-                print(f"[ERROR] Video file not found: {task_path}")
-                return
+                raise RuntimeError(f"Video file not found: {task_path}")
 
             audio_path = extract_audio(task_path, work_dir)
             audio_path = separate_vocals(audio_path, work_dir)
 
             if not transcriber:
-                print("[ERROR] Transcriber not initialized.")
-                return
+                raise RuntimeError("Transcriber not initialized.")
 
-            segments = transcriber.transcribe(audio_path, mode=options.mode)
+            audio = decode_audio(str(audio_path))
+            segments = transcriber.transcribe(
+                audio_path, mode=options.mode, batch_size=options.batch_size, recheck=options.recheck, audio=audio
+            )
+            if options.enable_rescue:
+                segments = GapRescuer(transcriber).rescue(segments, audio)
+            del audio
             if not segments:
                 print("[WARN] No speech detected. Skipping.")
                 return
@@ -203,21 +209,9 @@ def process_single_video(
                 print(f"[BACKUP] Created: {backup_jp.name}")
 
             write_srt(segments, jp_srt_path)
+            backup_existing_file(json_path)
             save_segments(segments, json_path, source_video=task_path)
             print(f"[SUCCESS] Saved JP Subtitles: {jp_srt_path.name}")
-
-            if options.enable_rescue:
-                backup_json = backup_existing_file(json_path)
-                if backup_json:
-                    print(f"[BACKUP] JSON saved: {backup_json.name}")
-
-                rescuer = GapRescuer(transcriber)
-                rescued_segments = rescuer.rescue(segments, audio_path)
-                if len(rescued_segments) > len(segments):
-                    segments = rescued_segments
-                    write_srt(segments, jp_srt_path)
-                    save_segments(segments, json_path, source_video=task_path)
-                    print("[SUCCESS] Updated JP Subtitles with rescued lines.")
 
         deepl_usage = "N/A"
         if (not options.skip_translate or options.translate_only) and segments:
@@ -227,15 +221,26 @@ def process_single_video(
                 translated_segments = translator.translate_segments(segments, progress_key=file_stem)
                 ko_srt_path = output_dir / f"{file_stem}.srt"
 
+                missing = sum(s["text"] == "[Error]" for s in translated_segments)
+                print(f"[REPORT] Translated {len(segments)-missing}/{len(segments)}")
+                partial = ko_srt_path.with_suffix(".partial.srt")
+                if missing:
+                    write_srt(translated_segments, partial)
+                    raise RuntimeError(f"{missing} missing lines. Resume with --translate-only. Saved {partial.name}")
+
                 backup_ko = backup_existing_file(ko_srt_path)
                 if backup_ko:
                     print(f"[BACKUP] Created: {backup_ko.name}")
 
                 write_srt(translated_segments, ko_srt_path)
+                translator.finish()
+                if partial.exists():
+                    partial.rename(partial.with_name(f"{partial.stem}_{time.time_ns()}.srt"))
                 print(f"[SUCCESS] Saved KO Subtitles: {ko_srt_path.name}")
                 deepl_usage = translator.get_usage()
             except Exception as exc:
                 print(f"\n[ERROR] Translation failed: {exc}")
+                raise
 
         elapsed = time.time() - start_time
         print(f"{'-' * 48}")
@@ -276,13 +281,17 @@ def run_batch(
     print(f"{'=' * 50}")
     print(f"[INFO] Total Task: {len(task_list)} targets found.")
 
+    failures = 0
     for index, task_path in enumerate(task_list, start=1):
         try:
             print(f"\n[TASK {index}/{len(task_list)}] Processing: {task_path.name}")
             process_single_video(task_path, transcriber, options, log_callback=log_callback)
         except Exception as exc:
+            failures += 1
             print(f"\n[CRITICAL ERROR] Task {index} failed: {exc}")
 
     print(f"\n{'=' * 50}")
+    if failures:
+        raise RuntimeError(f"{failures}/{len(task_list)} tasks failed or incomplete")
     print("  ALL TASKS COMPLETED!")
     print(f"{'=' * 50}\n")

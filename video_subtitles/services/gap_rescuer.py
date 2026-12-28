@@ -1,5 +1,3 @@
-import wave
-from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 import numpy as np
@@ -31,31 +29,11 @@ class GapRescuer:
         self.context_pad_sec = context_pad_sec
 
     def _find_active_islands(
-        self, audio_path: Path, gap_start: float, gap_end: float
+        self, audio: np.ndarray, gap_start: float, gap_end: float
     ) -> List[Tuple[float, float]]:
-        """Return active sub-intervals inside [gap_start, gap_end] via 100ms RMS probing."""
-        try:
-            with wave.open(str(audio_path), "rb") as wf:
-                if wf.getsampwidth() != 2:
-                    return [(gap_start, gap_end)]
-                sr = wf.getframerate()
-                n_channels = wf.getnchannels()
-                total_frames = wf.getnframes()
-
-                start_frame = max(0, int(gap_start * sr))
-                end_frame = min(total_frames, int(gap_end * sr))
-                if end_frame <= start_frame:
-                    return []
-
-                wf.setpos(start_frame)
-                raw = wf.readframes(end_frame - start_frame)
-                samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-                if n_channels > 1:
-                    samples = samples.reshape(-1, n_channels).mean(axis=1)
-        except Exception:
-            # Non-PCM or unreadable WAV: fall back to scanning the full gap
-            return [(gap_start, gap_end)]
-
+        """Probe the same mono 16 kHz waveform used by Whisper."""
+        sr = 16000
+        samples = audio[max(0, round(gap_start * sr)):round(gap_end * sr)]
         hop = max(1, int(sr * 0.1))  # 100ms frames
         n_hops = len(samples) // hop
         if n_hops == 0:
@@ -145,25 +123,23 @@ class GapRescuer:
                 kept.append({**cand, "start": cs, "end": ce, "text": text, "rescued": True})
         return kept
 
-    def rescue(self, segments: List[Dict[str, Any]], audio_path: Path) -> List[Dict[str, Any]]:
+    def rescue(self, segments: List[Dict[str, Any]], audio: np.ndarray) -> List[Dict[str, Any]]:
         """
         Finds gaps in segments and re-transcribes active audio islands.
         Returns a combined and sorted list of original and rescued segments.
         """
-        if not segments:
-            return []
 
         print(f"\n[GAP_RESCUE] Scanning for gaps > {self.min_gap_sec}s...")
 
         gaps: List[Tuple[float, float]] = []
-        if segments[0]["start"] > self.min_gap_sec:
-            gaps.append((0.0, segments[0]["start"]))
-
-        for i in range(len(segments) - 1):
-            gap_start = segments[i]["end"]
-            gap_end = segments[i + 1]["start"]
-            if gap_end - gap_start > self.min_gap_sec:
-                gaps.append((gap_start, gap_end))
+        cursor = 0.0
+        for seg in segments:
+            if seg["start"] - cursor > self.min_gap_sec:
+                gaps.append((cursor, seg["start"]))
+            cursor = max(cursor, seg["end"])
+        duration = len(audio) / 16000
+        if duration - cursor > self.min_gap_sec:
+            gaps.append((cursor, duration))
 
         if not gaps:
             print("[GAP_RESCUE] No significant gaps found.")
@@ -173,11 +149,11 @@ class GapRescuer:
 
         rescued_segments: List[Dict[str, Any]] = []
         for gap_start, gap_end in gaps:
-            islands = self._find_active_islands(audio_path, gap_start, gap_end)
+            islands = self._find_active_islands(audio, gap_start, gap_end)
             if not islands:
                 continue
             for isl_start, isl_end in islands:
-                new_segments = self.transcriber.transcribe_gap(audio_path, isl_start, isl_end)
+                new_segments = self.transcriber.transcribe_gap(audio, isl_start, isl_end)
                 filtered = self._filter_non_overlapping(
                     segments + rescued_segments, new_segments, gap_start, gap_end
                 )

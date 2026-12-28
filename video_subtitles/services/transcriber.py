@@ -5,7 +5,9 @@ import torch
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from faster_whisper import WhisperModel
+import numpy as np
+from faster_whisper import BatchedInferencePipeline, WhisperModel
+from faster_whisper.audio import decode_audio
 from tqdm.auto import tqdm
 import pynvml
 
@@ -54,7 +56,7 @@ class WhisperTranscriber:
         else:
             self.device = config.DEVICE
             
-        if config.COMPUTE_TYPE == "auto":
+        if config.COMPUTE_TYPE == "auto" or (self.device == "cpu" and config.COMPUTE_TYPE == "float16"):
             self.compute_type = "float16" if self.device == "cuda" else "int8"
         else:
             self.compute_type = config.COMPUTE_TYPE
@@ -147,7 +149,46 @@ class WhisperTranscriber:
 
         return chunks
 
-    def transcribe(self, audio_path: Path, mode: str = "movie") -> List[Dict[str, Any]]:
+    def _scored_chunks(self, segment, offset=0.0):
+        chunks = self._split_segment_words(segment)
+        words = segment.words or []
+        for chunk in chunks:
+            probs = [w.probability for w in words if chunk["start"] <= w.start < chunk["end"]]
+            chunk.update(
+                start=chunk["start"] + offset, end=chunk["end"] + offset,
+                avg_logprob=float(segment.avg_logprob),
+                no_speech_prob=float(segment.no_speech_prob),
+                compression_ratio=float(segment.compression_ratio),
+                word_probability=float(np.mean(probs)) if probs else None,
+            )
+        return chunks
+
+    @staticmethod
+    def _suspect(chunk):
+        prob = chunk["word_probability"]
+        return (chunk["avg_logprob"] < -1.0 or chunk["compression_ratio"] > 2.4
+                or (prob is not None and prob < 0.45)
+                or (chunk["no_speech_prob"] > 0.6 and chunk["avg_logprob"] < -0.65))
+
+    def _review(self, audio, chunks):
+        reviewed = []
+        for original in chunks:
+            if not self._suspect(original) or original["end"] - original["start"] < 0.5:
+                reviewed.append(original)
+                continue
+            candidates = self.transcribe_gap(audio, original["start"], original["end"])
+            # Require comparable coverage and a clear confidence gain.
+            if (candidates and candidates[0]["start"] <= original["start"] + 0.4
+                    and candidates[-1]["end"] >= original["end"] - 0.4
+                    and all(not self._suspect(c) and c["avg_logprob"] > original["avg_logprob"] + 0.15
+                            for c in candidates)):
+                reviewed.extend({**c, "rechecked": True} for c in candidates)
+            else:
+                reviewed.append(original)
+        return reviewed
+
+    def transcribe(self, audio_path: Path, mode: str = "movie", *, batch_size=1,
+                   recheck=False, audio=None) -> List[Dict[str, Any]]:
         print(f"[RUN] Starting Analysis [Mode: {mode.upper()}] : {audio_path.name}")
         is_ja = (config.SOURCE_LANGUAGE or "").lower() == "ja"
 
@@ -174,9 +215,17 @@ class WhisperTranscriber:
                 speech_pad_ms=300,           # Enough padding for natural fade
             )
 
+        if batch_size > 1 and not vad_filter:
+            print("[WARN] Batch mode requires VAD. Using sequential inference.")
+            batch_size = 1
+        if audio is None:
+            audio = decode_audio(str(audio_path))
+        engine = BatchedInferencePipeline(model=self.model) if batch_size > 1 else self.model
+        print(f"[RUN] Batch size {batch_size}, confidence review {recheck}")
         try:
-            segments, info = self.model.transcribe(
-                str(audio_path),
+            segments, info = engine.transcribe(
+                audio,
+                **({"batch_size": batch_size} if batch_size > 1 else {}),
                 language=config.SOURCE_LANGUAGE,
                 task="transcribe",
                 beam_size=5,
@@ -198,51 +247,55 @@ class WhisperTranscriber:
             with tqdm(total=round(info.duration), desc="[ANALYZING]", unit="sec", bar_format=bar_format) as pbar:
                 last_pos = 0.0
                 for segment in segments:
-                    results.extend(self._split_segment_words(segment))
+                    results.extend(self._scored_chunks(segment))
                     delta = max(0, round(segment.end - last_pos))
                     if delta:
                         pbar.update(delta)
                     last_pos = max(last_pos, segment.end)
                     pbar.set_postfix_str(self._get_gpu_stats())
-            return results
+            return self._review(audio, results) if recheck else results
         except RuntimeError as e:
-            if "CUDNN_STATUS_NOT_INITIALIZED" in str(e) and self.device == "cuda":
-                print("\n[WARN] cuDNN failure. Falling back to CPU...")
+            if batch_size > 1 and "out of memory" in str(e).lower():
+                print("[WARN] Insufficient memory for batch. Retrying sequentially.")
+            elif "CUDNN_STATUS_NOT_INITIALIZED" in str(e) and self.device == "cuda":
+                print("[WARN] cuDNN failure. Falling back to CPU...")
                 self.device = "cpu"
                 self.compute_type = "int8"
                 self.model = self._load_model()
-                return self.transcribe(audio_path, mode=mode)
-            raise e
+            else:
+                raise
+        del engine
+        return self.transcribe(audio_path, mode, batch_size=1, recheck=recheck, audio=audio)
 
-    def transcribe_gap(self, audio_path: Path, start_sec: float, end_sec: float) -> List[Dict[str, Any]]:
-        """High-recall transcription for a specific time range to rescue missed dialogue."""
-        duration = end_sec - start_sec
-        if duration < 0.5:  # Too short to analyze
+    def transcribe_gap(self, audio: np.ndarray, start_sec: float, end_sec: float) -> List[Dict[str, Any]]:
+        """Decode just the target samples and restore absolute timestamps."""
+        start = max(0, round(start_sec * 16000))
+        stop = min(len(audio), round(end_sec * 16000))
+        if stop - start < 8000:
             return []
-
-        print(f"[RESCUE] Re-analyzing Gap: {start_sec:.2f}s - {end_sec:.2f}s ({duration:.2f}s)")
+        print(f"[RESCUE] Re-analyzing {start_sec:.2f}s - {end_sec:.2f}s")
         is_ja = (config.SOURCE_LANGUAGE or "").lower() == "ja"
-
         try:
-            # High-recall settings for gap rescue
             segments, _ = self.model.transcribe(
-                str(audio_path),
+                audio[start:stop],
                 language=config.SOURCE_LANGUAGE,
-                clip_timestamps=[float(start_sec), float(end_sec)],
-                vad_filter=False,  # Disable VAD to catch faint speech
-                initial_prompt="これは聞き取りにくいセリフです。漏らさず書き起こしてください。" if is_ja else None,
-                no_speech_threshold=0.35,  # More aggressive
+                vad_filter=False,
+                initial_prompt="これは聞き取りにくいセリフです。" if is_ja else None,
+                no_speech_threshold=0.75,
                 log_prob_threshold=-1.0,
-                repetition_penalty=1.15,
-                no_repeat_ngram_size=3,
+                repetition_penalty=1.05,
+                no_repeat_ngram_size=0,
                 condition_on_previous_text=False,
                 word_timestamps=True,
             )
-
-            results: List[Dict[str, Any]] = []
+            results = []
             for segment in segments:
-                results.extend(self._split_segment_words(segment))
+                for chunk in self._scored_chunks(segment, start / 16000):
+                    chunk["end"] = min(stop / 16000, chunk["end"])
+                    if (chunk["end"] > chunk["start"] and not self._suspect(chunk)
+                            and chunk["no_speech_prob"] < 0.75):
+                        results.append(chunk)
             return results
-        except Exception as e:
-            print(f"[RESCUE_ERROR] Failed to analyze gap: {e}")
+        except RuntimeError as exc:
+            print(f"[WARN] Could not review interval: {exc}")
             return []

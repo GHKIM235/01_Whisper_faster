@@ -32,7 +32,7 @@ def separate_vocals(audio_path: Path, output_dir: Path) -> Path:
     # Final target path to keep it organized with original audio
     target_vocal_path = output_dir / f"{audio_path.stem}_vocals.wav"
 
-    if target_vocal_path.exists():
+    if target_vocal_path.exists() and target_vocal_path.stat().st_mtime_ns > audio_path.stat().st_mtime_ns:
         print(f"Vocal file already exists: {target_vocal_path.name}. Skipping separation.")
         return target_vocal_path
 

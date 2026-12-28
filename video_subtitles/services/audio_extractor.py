@@ -1,6 +1,9 @@
 """Extract an audio track from a video file using ffmpeg."""
 
-import os
+import json
+import wave
+from tempfile import NamedTemporaryFile
+from utils.atomic import atomic_write
 from pathlib import Path
 import subprocess
 
@@ -13,11 +16,19 @@ def extract_audio(video_path: Path, output_dir: Path) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
     audio_path = output_dir / f"{video_path.stem}_audio.wav"
 
-    # Optimization: Skip if the audio file already exists (useful if re-running)
-    if audio_path.exists():
-        print(f"Audio file already exists: {audio_path.name}. Skipping extraction.")
-        return audio_path
+    stamp = output_dir / "audio_cache.json"
+    stat = video_path.stat()
+    source = [str(video_path.resolve()), stat.st_size, stat.st_mtime_ns]
+    if stamp.exists() and audio_path.exists():
+        try:
+            if json.loads(stamp.read_text(encoding="utf-8")) == [source, _wav_info(audio_path)]:
+                print("[CACHE] Reusing verified audio")
+                return audio_path
+        except (ValueError, OSError, wave.Error, EOFError):
+            pass
 
+    with NamedTemporaryFile(dir=output_dir, suffix=".wav", delete=False) as tmp:
+        temp = Path(tmp.name)
     print(f"Extracting audio from: {video_path.name}")
     command = [
         "ffmpeg",
@@ -31,12 +42,16 @@ def extract_audio(video_path: Path, output_dir: Path) -> Path:
         "16000",       # 16kHz
         "-acodec",
         "pcm_s16le",    # Ensure high compatibility PCM
-        str(audio_path),
+        str(temp),
     ]
 
     try:
         # Run quietly unless an error occurs
-        subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
+        info = _wav_info(temp)
+        stamp.unlink(missing_ok=True)
+        temp.replace(audio_path)
+        atomic_write(stamp, json.dumps([source, info]))
     except subprocess.CalledProcessError as e:
         err_msg = (e.stderr or "").strip()
         print(f"[ERROR] ffmpeg failed: {e}")
@@ -44,4 +59,18 @@ def extract_audio(video_path: Path, output_dir: Path) -> Path:
             print(f"[ERROR] ffmpeg stderr: {err_msg}")
         raise RuntimeError(f"Could not extract audio from {video_path}")
 
+    finally:
+        temp.unlink(missing_ok=True)
     return audio_path
+
+
+def _wav_info(path: Path) -> list[int]:
+    with wave.open(str(path), "rb") as wav:
+        frames = wav.getnframes()
+        if (wav.getnchannels(), wav.getframerate(), wav.getsampwidth()) != (1, 16000, 2) or not frames:
+            raise ValueError("Invalid PCM format or empty WAV")
+        wav.setpos(frames - 1)
+        if len(wav.readframes(1)) != 2:
+            raise ValueError("Truncated WAV")
+    stat = path.stat()
+    return [stat.st_size, stat.st_mtime_ns, frames]

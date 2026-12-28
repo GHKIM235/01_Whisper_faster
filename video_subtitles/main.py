@@ -14,7 +14,13 @@ from app_pipeline import ProcessingOptions, collect_tasks, run_batch
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Automated Subtitle Generator")
-    parser.add_argument("--model", type=str, default=config.MODEL_NAME, help="Whisper model size")
+    models = parser.add_mutually_exclusive_group()
+    models.add_argument("--model", help="Whisper model name or local directory")
+    models.add_argument("--turbo", action=argparse.BooleanOptionalAction,
+                        help="Use large-v3-turbo, or large-v3 with --no-turbo")
+    parser.add_argument("--batch-size", type=int, help="1 disables batching (Turbo default 4, otherwise 1)")
+    parser.add_argument("--recheck", action=argparse.BooleanOptionalAction,
+                        help="Review low confidence dialogue (default on for non-Turbo movie mode)")
     parser.add_argument(
         "--mode",
         type=str,
@@ -35,7 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--rescue",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=config.ENABLE_GAP_RESCUE,
         help="Enable high-recall gap rescue analysis",
     )
@@ -48,21 +54,35 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main() -> None:
-    args = build_parser().parse_args()
-    options = ProcessingOptions(
-        model_name=args.model,
+def parse_options(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    model = args.model or config.MODEL_NAME
+    if args.turbo is not None:
+        model = "large-v3-turbo" if args.turbo else "large-v3"
+    turbo = model in ("turbo", "large-v3-turbo")
+    if args.batch_size is not None and args.batch_size < 1:
+        parser.error("--batch-size must be positive")
+    dialogue = args.mode == "movie"
+    return args.target, ProcessingOptions(
+        model_name=model,
+        batch_size=args.batch_size or (4 if turbo and dialogue and config.USE_VAD_FILTER else 1),
+        recheck=args.recheck if args.recheck is not None else dialogue and not turbo,
         mode=args.mode,
         skip_translate=args.skip_translate,
         translate_only=args.translate_only,
         enable_rescue=args.rescue,
     )
-    tasks = collect_tasks(args.target, args.translate_only)
+
+
+def main() -> None:
+    target, options = parse_options()
+    tasks = collect_tasks(target, options.translate_only)
     if not tasks:
-        if args.translate_only:
+        if options.translate_only:
             print(f"[INFO] No segment JSON files found in '{config.OUTPUT_DIR}'.")
         else:
-            target_dir = args.target or config.INPUT_DIR
+            target_dir = target or config.INPUT_DIR
             print(f"[INFO] No video files found in '{target_dir}'.")
         return
     run_batch(tasks, options)
