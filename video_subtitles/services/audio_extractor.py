@@ -32,6 +32,9 @@ def extract_audio(video_path: Path, output_dir: Path) -> Path:
     print(f"Extracting audio from: {video_path.name}")
     command = [
         "ffmpeg",
+        "-hide_banner",
+        "-loglevel", "error",
+        "-nostdin",
         "-y",
         "-i",
         str(video_path),
@@ -46,8 +49,11 @@ def extract_audio(video_path: Path, output_dir: Path) -> Path:
     ]
 
     try:
-        # Run quietly unless an error occurs
-        subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
+        # FFmpeg prints UTF-8 paths even when Windows defaults to CP949.
+        subprocess.run(
+            command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            encoding="utf-8", errors="replace",
+        )
         info = _wav_info(temp)
         stamp.unlink(missing_ok=True)
         temp.replace(audio_path)

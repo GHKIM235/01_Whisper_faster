@@ -1,4 +1,6 @@
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 import wave
@@ -82,6 +84,24 @@ class SubtitleTests(unittest.TestCase):
             self.assertEqual(tr.translate_segments(src)[0]["text"], "C")
             tr.finish()
             self.assertFalse(tr.progress_file.exists())
+
+    def test_ffmpeg_utf8_error_on_korean_windows(self):
+        run = subprocess.run
+        message = "LTX 정리/영상.mp4"
+
+        def failing_ffmpeg(cmd, **kwargs):
+            script = f"import sys; sys.stderr.buffer.write({message.encode('utf-8')!r}); sys.exit(1)"
+            return run([sys.executable, "-c", script], **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "services.audio_extractor.subprocess.run", side_effect=failing_ffmpeg
+        ):
+            video = Path(directory) / "영상.mp4"
+            video.touch()
+            with self.assertRaises(RuntimeError) as caught:
+                extract_audio(video, video.parent)
+            self.assertEqual(caught.exception.__context__.stderr, message)
+            self.assertFalse(list(video.parent.glob("*.wav")))
 
     @patch("services.audio_extractor.subprocess.run")
     def test_audio_cache(self, run):
